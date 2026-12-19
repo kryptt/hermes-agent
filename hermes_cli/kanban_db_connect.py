@@ -34,6 +34,18 @@ _INITIALIZED_PATHS: set[str] = set()
 # resolved path -> (st_dev, st_ino, PRAGMA schema_version) of the file the init pass ran on. A
 # backup restored at the same path is a different file (or schema) and must be migrated again.
 _INITIALIZED_FILES: dict[str, tuple[int, int, int]] = {}
+# Additive-migration stamp, persisted in the store's ``PRAGMA user_version``. ``connect()``
+# runs ``_migrate_add_optional_columns`` only while the stamp is below this, then writes it.
+# The caches above are per process, so without a persisted stamp every short-lived CLI
+# (``hermes kanban create``) replayed the legacy data rewrites on connect: the first
+# ``UPDATE task_events SET kind='promoted' WHERE kind='ready'`` took ~1.2 s cold on a
+# 74k-row table, holding RESERVED for the whole scan and parking every other writer
+# (quota-fitness 2026-12-19: 5.29 s write-lock park, 3 lost card creates). Bump this
+# whenever SCHEMA_SQL or the migration pass changes.
+_KANBAN_MIGRATION_VERSION = 1
+# Paths whose next connect must run the migration pass regardless of the stamp
+# (``init_db``'s documented "always re-run the migration pass" contract).
+_FORCE_MIGRATION_PATHS: set[str] = set()
 _INIT_LOCK = threading.RLock()
 _SQLITE_HEADER = b"SQLite format 3\x00"
 DEFAULT_BUSY_TIMEOUT_MS = 120_000
@@ -507,6 +519,52 @@ def _probe_for_corruption(resolved: Path) -> tuple[Optional[list[str]], Optional
     return messages, f"integrity_check returned {messages[0] if messages else '<no row>'!r}"
 
 
+def _walk_would_block_live_writers(resolved: Path) -> bool:
+    """True when the connect-time ``PRAGMA integrity_check`` must be skipped.
+
+    The walk holds a SHARED lock on the store for its whole run. On a WAL store
+    that blocks nobody, but on a rollback-journal (DELETE) store it blocks every
+    live commit: the committer sits in PENDING until the scan ends and every
+    other writer's ``BEGIN IMMEDIATE`` queues behind it. The healthy-path cache
+    (``_INITIALIZED_PATHS``) is per process, so a short-lived CLI
+    (``hermes kanban create``, one per alert delivery) re-ran the walk on every
+    invocation; concurrent creates on a ~29 MiB board serialised their scans
+    under the init flock and parked the board's write lock for seconds
+    (quota-fitness 2026-12-19: 5.29 s probe sample, 3 lost card creates,
+    1 unwritten resolve note). A store that already carries the kanban schema is
+    not about to have its schema created on top of it, so the walk is reserved
+    for the init path (no schema yet), WAL stores, and ``hermes kanban repair``
+    (the explicit full walk).
+
+    ``busy_timeout=0`` on the probe: a locked store means another connection is
+    live, which is itself the reason not to walk — and waiting the connection's
+    120 s here would reproduce the stall. ``OperationalError`` that is not busy
+    (a store sqlite refuses to read) returns False so the real guard classifies
+    it.
+    """
+    probe = _sqlite_connect(resolved)
+    try:
+        probe.execute("PRAGMA busy_timeout=0")
+        row = probe.execute("PRAGMA journal_mode").fetchone()
+        mode = str(row[0]).lower() if row and row[0] is not None else ""
+        if mode == "wal":
+            return False
+        # Not ``_schema_is_present``: it swallows every DatabaseError (busy
+        # included) into False, and a busy probe must SKIP the walk, not run it.
+        row = probe.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks' LIMIT 1"
+        ).fetchone()
+        return row is not None
+    except sqlite3.OperationalError as exc:
+        if _is_busy_error(exc):
+            return True
+        raise
+    except sqlite3.DatabaseError:
+        return False
+    finally:
+        probe.close()
+
+
 def _guard_existing_db_is_healthy(path: Path) -> None:
     """Run ``PRAGMA integrity_check`` on an existing non-empty DB file.
 
@@ -525,6 +583,14 @@ def _guard_existing_db_is_healthy(path: Path) -> None:
     except OSError:
         return
     if _missing_or_empty(resolved) or str(resolved) in _INITIALIZED_PATHS:
+        return
+    if _walk_would_block_live_writers(resolved):
+        _kb._log.info(
+            "kanban DB %s: skipping the connect-time integrity_check — an initialized "
+            "rollback-journal store's scan holds SHARED for its whole run and blocks live "
+            "commits. Run `hermes kanban repair` for a full integrity_check.",
+            resolved,
+        )
         return
     messages, reason = _probe_for_corruption(resolved)
     if reason is None:
@@ -641,6 +707,21 @@ def _file_identity(path: Path, conn: sqlite3.Connection) -> Optional[tuple[int, 
     except (OSError, sqlite3.DatabaseError):
         return None
     return st.st_dev, st.st_ino, schema_version
+
+
+def _migration_is_current(conn: sqlite3.Connection) -> bool:
+    """Whether the store's ``PRAGMA user_version`` stamp is at the current migration level.
+
+    A header read (no lock, no scan), so the already-migrated boards a short-lived
+    CLI opens pay nothing for the legacy data rewrites. An unreadable/unparsable
+    stamp returns False so the full pass runs.
+    """
+    try:
+        row = conn.execute("PRAGMA user_version").fetchone()
+        version = int(row[0]) if row is not None and row[0] is not None else 0
+    except (TypeError, ValueError, sqlite3.Error):
+        return False
+    return version >= _KANBAN_MIGRATION_VERSION
 
 
 def _is_initialized_file(path: Path, resolved: str, conn: sqlite3.Connection) -> bool:
@@ -798,7 +879,11 @@ def connect(db_path: Optional[Path] = None, *, board: Optional[str] = None) -> s
             # threads can't race the ALTER TABLE pass with stale PRAGMA snapshots.
             if resolved not in _INITIALIZED_PATHS:
                 conn.executescript(_kb.SCHEMA_SQL)
-                _migrate_add_optional_columns(conn)
+                force = resolved in _FORCE_MIGRATION_PATHS
+                _FORCE_MIGRATION_PATHS.discard(resolved)
+                if force or not _migration_is_current(conn):
+                    _migrate_add_optional_columns(conn)
+                    conn.execute(f"PRAGMA user_version = {_KANBAN_MIGRATION_VERSION}")
                 identity = _file_identity(path, conn)
                 if identity is not None:
                     _INITIALIZED_FILES[resolved] = identity
@@ -836,8 +921,14 @@ def init_db(db_path: Optional[Path] = None, *, board: Optional[str] = None) -> P
     # Clear the cache entry so connect() re-runs schema + migrations.
     with _INIT_LOCK:
         _INITIALIZED_PATHS.discard(str(path.resolve()))
-    with contextlib.closing(connect(path)):
-        pass
+        _INITIALIZED_FILES.pop(str(path.resolve()), None)
+        _FORCE_MIGRATION_PATHS.add(str(path.resolve()))
+    try:
+        with contextlib.closing(connect(path)):
+            pass
+    finally:
+        with _INIT_LOCK:
+            _FORCE_MIGRATION_PATHS.discard(str(path.resolve()))
     return path
 
 
