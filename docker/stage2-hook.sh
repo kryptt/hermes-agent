@@ -369,11 +369,35 @@ fi
 #   platforms/pairing  0600 root-owned approvals leave approved users unauthorized (#10270)
 #   pairing            the legacy pairing location
 # A correctly owned tree costs one read-only walk; rootless containers warn and continue.
-for sub in profiles cron installs cache/uv platforms/pairing pairing; do
-    if [ -d "$HERMES_HOME/$sub" ] && tree_has_non_hermes_owner "$HERMES_HOME/$sub"; then
-        chown_hermes_tree "$HERMES_HOME/$sub"
+#
+# That walk is a full stat of every entry in those trees (hundreds of thousands of entries on a
+# populated volume; minutes on a network-backed $HERMES_HOME) and it ran on EVERY start. It is now
+# stamp-guarded: a clean walk records itself in $HERMES_HOME/.ownership-healed, owned by the hermes
+# UID, and a hermes-owned stamp skips the walk. The stamp's owner is the validation — a stamp
+# owned by any other uid is ignored and the walk re-runs, so a heal always completes. A root-run
+# hermes command drops the stamp before dispatch (hermes_cli/ownership_stamp.py): that CLI is the
+# only thing that plants non-hermes owners under these trees. Force a re-walk by hand with
+# `rm -f "$HERMES_HOME/.ownership-healed"` (and restart the container).
+# [fleet#148] ownership walk: stamp-guarded
+OWNER_STAMP="$HERMES_HOME/.ownership-healed"
+if [ ! -f "$OWNER_STAMP" ] || [ "$(stat -c %u "$OWNER_STAMP" 2>/dev/null)" != "$actual_hermes_uid" ]; then
+    for sub in profiles cron installs cache/uv platforms/pairing pairing; do
+        if [ -d "$HERMES_HOME/$sub" ] && tree_has_non_hermes_owner "$HERMES_HOME/$sub"; then
+            chown_hermes_tree "$HERMES_HOME/$sub"
+        fi
+    done
+    # Only a root walk can make the stamp hermes-owned (rootless: chown fails, no stamp is written
+    # and the next start walks again). rm -f first so a symlink planted at the stamp path is
+    # unlinked rather than followed and truncated (CWE-59).
+    if [ "$(id -u)" = 0 ]; then
+        rm -f "$OWNER_STAMP" 2>/dev/null || true
+        if : > "$OWNER_STAMP" 2>/dev/null; then
+            chown hermes:hermes "$OWNER_STAMP" 2>/dev/null || true
+        fi
     fi
-done
+else
+    echo "[stage2] Ownership walk skipped: $OWNER_STAMP is present and owned by hermes"
+fi
 
 # Always ensure logs/gateways is hermes-owned (#45258). Formerly healed by
 # restartable gateway log/run chown — removed due to symlink TOCTOU

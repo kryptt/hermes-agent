@@ -445,6 +445,13 @@ if __name__ == "__main__" and getattr(sys.modules.get("__main__"), "__file__", N
     # override on the stripped argv, and `--profile default` would fall to the sticky profile.
     sys.modules.setdefault("hermes_cli.main", sys.modules["__main__"])
 _apply_profile_override()
+# The Docker stage2 hook skips its per-boot ownership walk while a hermes-owned clean-walk stamp
+# ($HERMES_HOME/.ownership-healed) is present. A root-run CLI can leave root-owned files in the
+# trees that walk heals, so a root-run CLI drops the stamp before dispatch and the next start
+# walks again. No-op for every non-root run (and on platforms without an effective uid).
+from hermes_cli.ownership_stamp import invalidate_ownership_stamp as _invalidate_ownership_stamp
+
+_invalidate_ownership_stamp()
 if sys.argv[1:3] == ["gateway", "service-status"]:  # read-only probe: answer before any home writes
     from hermes_cli.gateway_runtime_cli import answer_service_status_early
     answer_service_status_early(sys.argv[1:])
